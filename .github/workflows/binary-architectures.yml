@@ -1,0 +1,72 @@
+# Which GPU architectures does the shipped binary actually contain?
+#
+# AutoDock-GPU is built here with `make DEVICE=GPU NUMWI=128` and no TARGETS.
+# DEVICE=GPU auto-detects CUDA through the build's test_cuda.sh — OpenCL is used
+# only if that test fails — and an absent TARGETS covers every architecture nvcc
+# lists from 50 up. Which ones those are depends on the CUDA version in the base
+# image, so it is a property of the build, not of the source.
+#
+# It matters because the binary embeds `code=sm_XX` and no PTX. With no PTX the
+# driver has nothing to JIT from, so a card whose architecture is absent cannot
+# be served at all — it is not a slow path, it is no path.
+#
+# cuobjdump ships in the CUDA devel base, so this needs no GPU and no docking
+# run. It reports rather than gates: the architecture set is a fact about the
+# image that belongs in the log, and a deployment decision reads it.
+
+name: binary-architectures
+
+on:
+  push:
+    branches: [main]
+    paths: ['Dockerfile', '.github/workflows/binary-architectures.yml']
+  pull_request:
+    paths: ['Dockerfile', '.github/workflows/binary-architectures.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  list-architectures:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Read the published binary's architectures
+        run: |
+          IMAGE=ghcr.io/novomcp/autodock-gpu:latest
+          echo "image: $IMAGE"
+          docker pull -q "$IMAGE"
+
+          echo "--- cuobjdump --list-elf /usr/local/bin/autodock_gpu"
+          docker run --rm --entrypoint cuobjdump "$IMAGE" \
+            --list-elf /usr/local/bin/autodock_gpu | tee /tmp/elf.txt
+
+          echo
+          echo "--- architectures found"
+          ARCHS=$(grep -oE 'sm_[0-9]+' /tmp/elf.txt | sort -u -t_ -k2 -n | tr '\n' ' ')
+          echo "${ARCHS:-none}"
+
+          if [ -z "$ARCHS" ]; then
+            echo "::error::cuobjdump reported no sm_ entries — this binary has no embedded device code"
+            exit 1
+          fi
+
+          echo
+          echo "--- what that means per card"
+          # sm_86 Ampere (3090) · sm_89 Ada (4090) · sm_120 Blackwell (5090, RTX PRO 6000)
+          for pair in "86:RTX 3090 (Ampere)" "89:RTX 4090 (Ada)" "120:RTX 5090 / RTX PRO 6000 (Blackwell)"; do
+            sm="${pair%%:*}"; name="${pair#*:}"
+            if grep -q "sm_${sm}\b" /tmp/elf.txt; then
+              echo "  supported:   sm_${sm}  $name"
+            else
+              echo "  UNSUPPORTED: sm_${sm}  $name"
+            fi
+          done
+
+          echo
+          if grep -qE '\.ptx|compute_[0-9]+' /tmp/elf.txt; then
+            echo "PTX is present: an absent architecture may still be reachable by JIT."
+          else
+            echo "No PTX: an absent architecture cannot be reached at all."
+          fi
