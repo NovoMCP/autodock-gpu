@@ -1,0 +1,137 @@
+# Publish the amd64 Blackwell (sm_120) image.
+#
+# Separate from docker-publish.yml on purpose. That workflow builds :latest on
+# every push to main; this one is a CUDA 13 devel base and a from-source CUDA
+# compile, so it is gated on the files that actually change what it produces.
+# It must never touch :latest — :latest stays the CUDA 11.8 build whose fourteen
+# architectures cover every pre-Blackwell card.
+
+name: Publish Docker image (Blackwell)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Dockerfile.blackwell'
+      - 'main.py'
+      - 'requirements.txt'
+      - '.github/workflows/docker-publish-blackwell.yml'
+  pull_request:
+    paths:
+      - 'Dockerfile.blackwell'
+      - 'main.py'
+      - 'requirements.txt'
+      - '.github/workflows/docker-publish-blackwell.yml'
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  blackwell-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      # The CUDA 13 devel base plus the build tree does not fit beside the
+      # runner's preinstalled toolchains.
+      - name: Reclaim runner disk
+        run: |
+          echo "before: $(df -h / | awk 'NR==2{print $4}') free"
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
+                      /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          echo "after:  $(df -h / | awk 'NR==2{print $4}') free"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_PAT }}
+
+      - name: Short SHA
+        id: sha
+        run: echo "short=$(echo ${{ github.sha }} | cut -c1-7)" >> "$GITHUB_OUTPUT"
+
+      # On a pull request this compiles and loads the image locally but pushes
+      # nothing, so a build that cannot produce sm_120 is caught before merge
+      # rather than after. The compile is the risk worth paying for: the source
+      # is fetched from upstream at build time, so it can start failing without
+      # anything in this repository changing.
+      - name: Build (amd64, sm_120)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.blackwell
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          load: ${{ github.event_name == 'pull_request' }}
+          tags: |
+            ghcr.io/novomcp/autodock-gpu:blackwell-amd64
+            ghcr.io/novomcp/autodock-gpu:blackwell-amd64-${{ steps.sha.outputs.short }}
+
+      # The build already fails if nvcc does not know 120 — test_cuda.sh greps
+      # each requested target against --list-gpu-arch and exits non-zero. This
+      # checks the other end: that the architecture asked for is in the binary
+      # that shipped. Unlike binary-architectures.yml, which reports what :latest
+      # happens to contain, sm_120 here was requested explicitly, so its absence
+      # is a build defect and this step asserts rather than reports.
+      - name: The shipped binary contains sm_120
+        run: |
+          IMAGE=ghcr.io/novomcp/autodock-gpu:blackwell-amd64-${{ steps.sha.outputs.short }}
+          # Already in the local daemon on a pull request; pulled when published.
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            docker pull -q "$IMAGE"
+          fi
+
+          echo "--- cuobjdump --list-elf /usr/local/bin/autodock_gpu"
+          docker run --rm --entrypoint cuobjdump "$IMAGE" \
+            --list-elf /usr/local/bin/autodock_gpu | tee /tmp/elf.txt
+
+          ARCHS=$(grep -oE 'sm_[0-9]+' /tmp/elf.txt | sort -u -t_ -k2 -n | tr '\n' ' ')
+          echo
+          echo "architectures: ${ARCHS:-none}"
+
+          if ! grep -q 'sm_120\b' /tmp/elf.txt; then
+            echo "::error::sm_120 was requested via TARGETS=120 but is absent from the shipped binary"
+            exit 1
+          fi
+          echo "ok: sm_120 is present — RTX 5090 / RTX PRO 6000 (Blackwell) can be served"
+
+          # Worth seeing in the log: this image is deliberately narrow. :latest
+          # is the one that carries the pre-Blackwell cards.
+          for pair in "86:RTX 3090 (Ampere)" "89:RTX 4090 (Ada)"; do
+            sm="${pair%%:*}"; name="${pair#*:}"
+            if grep -q "sm_${sm}\b" /tmp/elf.txt; then
+              echo "  also present: sm_${sm}  $name"
+            else
+              echo "  not in this image: sm_${sm}  $name — use :latest, which has it"
+            fi
+          done
+
+          if grep -qE '\.ptx|compute_[0-9]+' /tmp/elf.txt; then
+            echo "PTX is present: other architectures may be reachable by JIT."
+          else
+            echo "No PTX, as expected: Makefile.Cuda emits code=sm_NNN only."
+          fi
+
+      - name: Verify :latest was not touched
+        if: github.event_name != 'pull_request'
+        run: |
+          # A mistake here would replace the image every pre-Blackwell deployment
+          # pulls, so it is worth one explicit check rather than trusting the tags.
+          LATEST_DIGEST=$(docker manifest inspect ghcr.io/novomcp/autodock-gpu:latest \
+            | sha256sum | cut -c1-16)
+          BLACKWELL_DIGEST=$(docker manifest inspect ghcr.io/novomcp/autodock-gpu:blackwell-amd64 \
+            | sha256sum | cut -c1-16)
+          echo "latest manifest    $LATEST_DIGEST"
+          echo "blackwell manifest $BLACKWELL_DIGEST"
+          if [ "$LATEST_DIGEST" = "$BLACKWELL_DIGEST" ]; then
+            echo "::error:::latest and :blackwell-amd64 resolve to the same manifest — :latest was overwritten"
+            exit 1
+          fi
+          echo "ok: :latest is a different image and was left alone"
