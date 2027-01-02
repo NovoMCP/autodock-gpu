@@ -79,6 +79,31 @@ docker run -p 8022:8022 ghcr.io/novomcp/autodock-gpu:latest
 
 Point the NovoMCP engine at this service by setting `AUTODOCK_GPU_URL` to its URL.
 
+### Which tag
+
+The binary embeds `code=sm_NN` for each architecture it was built for and **no
+PTX**, so the driver has nothing to JIT from: a card whose architecture is
+absent cannot be served at all, slowly or otherwise. Pick the tag by card.
+
+| Tag | Platform | Architectures | Use it for |
+| :--- | :--- | :--- | :--- |
+| `latest` | amd64 | `sm_50 52 53 60 61 62 70 72 75 80 86 87 89 90` | Every pre-Blackwell card, including the RTX 3090 (`sm_86`) and RTX 4090 (`sm_89`) |
+| `blackwell-amd64` | amd64 | `sm_120` | RTX 5090, RTX PRO 6000 Blackwell |
+| `spark` | arm64 | `sm_121` | NVIDIA DGX Spark (GB10) |
+
+`latest` is a CUDA 11.8 build whose `nvcc` never listed 120, which is why
+Blackwell needs its own tag rather than a rebuild of that one. The architecture
+sets above are read out of the shipped binaries with `cuobjdump --list-elf` in
+CI, not inferred from the CUDA version — see the `binary-architectures` and
+`Publish Docker image (Blackwell)` workflows.
+
+To check a binary yourself:
+
+```
+docker run --rm --entrypoint cuobjdump ghcr.io/novomcp/autodock-gpu:latest \
+  --list-elf /usr/local/bin/autodock_gpu
+```
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE). Third-party components built or installed at container-build time are listed in [NOTICE](NOTICE).
